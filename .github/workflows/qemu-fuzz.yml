@@ -1,22 +1,32 @@
 name: qemu-virtio-fuzz
 
-# 在 CI 里编译 qemu-fuzz-x86_64 并分片跑，crash 与语料作为 artifact 回传。
-# 手动触发：Actions -> qemu-virtio-fuzz -> Run workflow
+# 编 qemu-fuzz-x86_64（真实设备模型 + libFuzzer + ASan/UBSan），matrix 分片跑，
+# crash 与语料作为 artifact 回传。push 本文件即自动触发，也可在 Actions 页面手动 Run workflow。
 on:
+  push:
+    branches: [ main ]
+    paths:
+      - ".github/workflows/qemu-fuzz.yml"
   workflow_dispatch:
     inputs:
       fuzz_seconds:
         description: "每个分片的 fuzz 时长（秒）"
-        default: "3000"
+        default: "900"
       shards:
-        description: "分片数（1-10）"
+        description: "分片数（1-8）"
         default: "6"
   schedule:
-    - cron: "0 3 * * 1"   # 每周一 03:00 UTC 例行跑
+    - cron: "0 3 * * 1"
+
+env:
+  QEMU_VERSION: "6.2.0"
+  # configure 默认 prefix=/usr/local，固件必须落到这里才找得到 bios-256k.bin
+  QEMU_DATADIR: "/usr/local/share/qemu"
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
       - name: deps
         run: |
@@ -27,12 +37,18 @@ jobs:
             libattr1-dev libcap-dev libcap-ng-dev \
             zlib1g-dev pkg-config
 
-      # 官方发布包自带 pc-bios 固件，不会有 Debian dfsg 剥包导致的问题
-      - name: fetch qemu 6.2.0
+      - name: fetch qemu ${{ env.QEMU_VERSION }}
         run: |
-          curl -sSL -o qemu.tar.xz https://download.qemu.org/qemu-6.2.0.tar.xz
+          curl -sSL -o qemu.tar.xz https://download.qemu.org/qemu-${QEMU_VERSION}.tar.xz
           tar -xJf qemu.tar.xz
-          echo "QEMU_SRC=$PWD/qemu-6.2.0" >> $GITHUB_ENV
+          echo "QEMU_SRC=$PWD/qemu-${QEMU_VERSION}" >> $GITHUB_ENV
+
+      # 官方源码包自带 178 个 pc-bios 条目，不需要 Debian dfsg 那种空占位
+      - name: stage firmware
+        run: |
+          sudo mkdir -p "$QEMU_DATADIR"
+          sudo cp -n "$QEMU_SRC"/pc-bios/* "$QEMU_DATADIR"/ || true
+          ls "$QEMU_DATADIR"/bios-256k.bin
 
       # 关键：CXX=clang++，否则链接阶段用 g++ 会报 unrecognized argument -fsanitize=fuzzer
       - name: configure
@@ -51,21 +67,24 @@ jobs:
       - name: smoke test
         run: |
           cd "$QEMU_SRC"
-          ./build/qemu-fuzz-x86_64 --fuzz-target=generic-fuzz-virtio-blk -runs=200
+          ./build/qemu-fuzz-x86_64 --fuzz-target=generic-fuzz-virtio-blk -runs=200 -print_final_stats=1
 
-      - uses: actions/upload-artifact@v4
+      - name: upload bundle
+        uses: actions/upload-artifact@v4
         with:
-          name: qemu-fuzz-binary
-          path: ${{ env.QEMU_SRC }}/build/qemu-fuzz-x86_64
+          name: qemu-fuzz-bundle
           retention-days: 3
+          path: |
+            ${{ env.QEMU_SRC }}/build/qemu-fuzz-x86_64
+            ${{ env.QEMU_SRC }}/pc-bios
 
   fuzz:
     needs: build
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        # 目标 × 分片；同一目标多分片靠不同 seed 扩大探索面
         target:
           - generic-fuzz-virtio-9p-synth
           - generic-fuzz-virtio-blk
@@ -86,13 +105,20 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: qemu-fuzz-binary
-          path: bin
+          name: qemu-fuzz-bundle
+          path: bundle
+
+      - name: stage firmware
+        run: |
+          sudo mkdir -p "$QEMU_DATADIR"
+          sudo cp -rn bundle/pc-bios/* "$QEMU_DATADIR"/ || true
+          ls "$QEMU_DATADIR"/bios-256k.bin
+          chmod +x bundle/qemu-fuzz-x86_64
 
       - name: restore corpus
         uses: actions/cache/restore@v4
         with:
-          path: corpus/${{ matrix.target }}
+          path: corpus/${{ matrix.target }}/shard${{ matrix.shard }}
           key: corpus-${{ matrix.target }}-${{ matrix.shard }}-${{ github.run_id }}
           restore-keys: |
             corpus-${{ matrix.target }}-${{ matrix.shard }}-
@@ -100,29 +126,33 @@ jobs:
 
       - name: fuzz
         run: |
-          chmod +x bin/qemu-fuzz-x86_64
-          mkdir -p corpus/${{ matrix.target }} artifacts
-          # 每个分片用不同 seed 起点，避免重复探索
-          ./bin/qemu-fuzz-x86_64 \
+          mkdir -p corpus/${{ matrix.target }}/shard${{ matrix.shard }} artifacts
+          ./bundle/qemu-fuzz-x86_64 \
             --fuzz-target=${{ matrix.target }} \
-            -max_total_time=${{ github.event.inputs.fuzz_seconds || '3000' }} \
+            -max_total_time=${{ github.event.inputs.fuzz_seconds || '900' }} \
             -seed=$((1000 + ${{ matrix.shard }} * 7)) \
             -rss_limit_mb=2048 \
             -artifact_prefix=artifacts/ \
             -print_final_stats=1 \
-            corpus/${{ matrix.target }} 2>&1 | tee fuzz.log
+            corpus/${{ matrix.target }}/shard${{ matrix.shard }} 2>&1 | tee fuzz.log
 
       - name: collect crashes
         if: always()
         run: |
-          echo "### ${{ matrix.target }} shard ${{ matrix.shard }}" >> $GITHUB_STEP_SUMMARY
-          grep -E 'Done |stat::|ERROR|crash-' fuzz.log | tail -20 >> $GITHUB_STEP_SUMMARY || true
-          ls -l artifacts || true
+          {
+            echo "### ${{ matrix.target }} shard ${{ matrix.shard }}"
+            echo '```'
+            grep -E 'Done |stat::|ERROR|SUMMARY|crash-|leak-' fuzz.log | tail -25 || true
+            echo '```'
+            ls -l artifacts || true
+          } >> $GITHUB_STEP_SUMMARY
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: fuzz-${{ matrix.target }}-shard${{ matrix.shard }}
+          retention-days: 7
+          if-no-files-found: ignore
           path: |
             artifacts/
             fuzz.log
@@ -131,5 +161,5 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          path: corpus/${{ matrix.target }}
+          path: corpus/${{ matrix.target }}/shard${{ matrix.shard }}
           key: corpus-${{ matrix.target }}-${{ matrix.shard }}-${{ github.run_id }}
